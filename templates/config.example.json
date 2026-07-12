@@ -1,0 +1,21 @@
+{
+  "allowedCommands": [
+    "ls",
+    "cat",
+    "grep",
+    "docker",
+    "systemctl",
+    "tail",
+    "df",
+    "nginx",
+    "uptime",
+    "hostname"
+  ],
+  "servers": {
+    "example-vps": {
+      "host": "203.0.113.10",
+      "username": "root",
+      "privateKeyPath": "~/.ssh/id_ed25519"
+    }
+  }
+}

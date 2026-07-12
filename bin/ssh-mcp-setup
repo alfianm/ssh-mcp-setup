@@ -1,0 +1,388 @@
+#!/usr/bin/env bash
+# ssh-mcp-setup — portable installer for @uarlouski/ssh-mcp-server on Cursor + Codex
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TEMPLATE="${ROOT_DIR}/templates/config.example.json"
+CONFIG_DIR="${SSH_MCP_CONFIG_DIR:-${HOME}/.config/ssh-mcp}"
+CONFIG_PATH="${SSH_MCP_CONFIG_PATH:-${CONFIG_DIR}/config.json}"
+CURSOR_MCP="${CURSOR_MCP_PATH:-${HOME}/.cursor/mcp.json}"
+CODEX_TOML="${CODEX_CONFIG_PATH:-${HOME}/.codex/config.toml}"
+MCP_NAME="${SSH_MCP_SERVER_NAME:-vps}"
+NPM_PKG="@uarlouski/ssh-mcp-server@latest"
+
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+info() { printf '%s\n' "$*"; }
+need() { command -v "$1" >/dev/null 2>&1 || die "missing dependency: $1"; }
+
+expand_path() {
+  local p="$1"
+  if [[ "$p" == ~* ]]; then
+    p="${p/#\~/$HOME}"
+  fi
+  printf '%s\n' "$p"
+}
+
+ensure_dirs() {
+  mkdir -p "$CONFIG_DIR" "$(dirname "$CURSOR_MCP")" "$(dirname "$CODEX_TOML")"
+}
+
+init_config() {
+  ensure_dirs
+  if [[ -f "$CONFIG_PATH" ]]; then
+    info "config already exists: $CONFIG_PATH"
+    return 0
+  fi
+  [[ -f "$TEMPLATE" ]] || die "template not found: $TEMPLATE"
+  cp "$TEMPLATE" "$CONFIG_PATH"
+  info "created $CONFIG_PATH from template"
+  info "edit servers, then run: ssh-mcp-setup doctor"
+}
+
+cmd_init() { init_config; }
+
+cmd_path() {
+  printf 'config=%s\n' "$CONFIG_PATH"
+  printf 'cursor=%s\n' "$CURSOR_MCP"
+  printf 'codex=%s\n' "$CODEX_TOML"
+}
+
+py_json() {
+  need python3
+  CONFIG_PATH="$CONFIG_PATH" CURSOR_MCP="$CURSOR_MCP" MCP_NAME="$MCP_NAME" NPM_PKG="$NPM_PKG" \
+    python3 - "$@"
+}
+
+merge_cursor() {
+  py_json <<'PY'
+import json, os, pathlib, sys
+
+config_path = pathlib.Path(os.environ["CONFIG_PATH"]).expanduser().resolve()
+cursor_path = pathlib.Path(os.environ["CURSOR_MCP"]).expanduser()
+name = os.environ["MCP_NAME"]
+pkg = os.environ["NPM_PKG"]
+
+cursor_path.parent.mkdir(parents=True, exist_ok=True)
+if cursor_path.exists():
+    data = json.loads(cursor_path.read_text() or "{}")
+else:
+    data = {}
+
+if not isinstance(data, dict):
+    sys.exit("cursor mcp.json root must be an object")
+
+servers = data.setdefault("mcpServers", {})
+if not isinstance(servers, dict):
+    sys.exit("mcpServers must be an object")
+
+servers[name] = {
+    "command": "npx",
+    "args": ["-y", pkg, f"--configPath={config_path}"],
+}
+
+cursor_path.write_text(json.dumps(data, indent=2) + "\n")
+print(f"updated {cursor_path} → mcpServers.{name}")
+PY
+}
+
+merge_codex() {
+  need python3
+  CONFIG_PATH="$CONFIG_PATH" CODEX_TOML="$CODEX_TOML" MCP_NAME="$MCP_NAME" NPM_PKG="$NPM_PKG" \
+    python3 <<'PY'
+import os, pathlib, re
+
+config_path = pathlib.Path(os.environ["CONFIG_PATH"]).expanduser().resolve()
+toml_path = pathlib.Path(os.environ["CODEX_TOML"]).expanduser()
+name = os.environ["MCP_NAME"]
+pkg = os.environ["NPM_PKG"]
+section = f"[mcp_servers.{name}]"
+block = (
+    f"{section}\n"
+    f'command = "npx"\n'
+    f'args = ["-y", "{pkg}", "--configPath={config_path}"]\n'
+)
+
+toml_path.parent.mkdir(parents=True, exist_ok=True)
+text = toml_path.read_text() if toml_path.exists() else ""
+
+# Replace existing section for this server, else append.
+pattern = re.compile(
+    rf"(?ms)^\[mcp_servers\.{re.escape(name)}\]\n(?:^(?!\[).*\n)*"
+)
+if pattern.search(text):
+    text = pattern.sub(block + "\n", text, count=1)
+else:
+    if text and not text.endswith("\n"):
+        text += "\n"
+    if text and not text.endswith("\n\n"):
+        text += "\n"
+    text += block + "\n"
+
+toml_path.write_text(text)
+print(f"updated {toml_path} → {section}")
+PY
+}
+
+cmd_install() {
+  local do_cursor=0 do_codex=0
+  if [[ $# -eq 0 ]]; then
+    do_cursor=1
+    do_codex=1
+  else
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --all) do_cursor=1; do_codex=1; shift ;;
+        --cursor) do_cursor=1; shift ;;
+        --codex) do_codex=1; shift ;;
+        -h|--help)
+          cat <<'EOF'
+Usage: ssh-mcp-setup install [--all|--cursor|--codex]
+
+Default: install for both Cursor and Codex.
+EOF
+          return 0
+          ;;
+        *) die "unknown option: $1" ;;
+      esac
+    done
+  fi
+
+  need npx
+  init_config
+  [[ -f "$CONFIG_PATH" ]] || die "missing config: $CONFIG_PATH"
+
+  if [[ "$do_cursor" -eq 1 ]]; then
+    merge_cursor
+  fi
+  if [[ "$do_codex" -eq 1 ]]; then
+    merge_codex
+  fi
+
+  info ""
+  info "done. Next:"
+  info "  1) edit servers: $CONFIG_PATH"
+  info "  2) run:        ssh-mcp-setup doctor"
+  info "  3) reload MCP in Cursor / restart Codex"
+}
+
+cmd_add() {
+  local name="" host="" user="" key="" port=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) name="${2:-}"; shift 2 ;;
+      --host) host="${2:-}"; shift 2 ;;
+      --user|--username) user="${2:-}"; shift 2 ;;
+      --key|--private-key) key="${2:-}"; shift 2 ;;
+      --port) port="${2:-}"; shift 2 ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: ssh-mcp-setup add --name NAME --host HOST --user USER --key PATH [--port PORT]
+EOF
+        return 0
+        ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+
+  [[ -n "$name" && -n "$host" && -n "$user" && -n "$key" ]] \
+    || die "required: --name --host --user --key"
+
+  init_config
+  NAME="$name" HOST="$host" USER="$user" KEY="$key" PORT="$port" CONFIG_PATH="$CONFIG_PATH" \
+    py_json <<'PY'
+import json, os, pathlib, sys
+
+path = pathlib.Path(os.environ["CONFIG_PATH"]).expanduser()
+data = json.loads(path.read_text())
+servers = data.setdefault("servers", {})
+if not isinstance(servers, dict):
+    sys.exit("servers must be an object")
+
+entry = {
+    "host": os.environ["HOST"],
+    "username": os.environ["USER"],
+    "privateKeyPath": os.environ["KEY"],
+}
+port = os.environ.get("PORT", "").strip()
+if port:
+    entry["port"] = int(port)
+
+name = os.environ["NAME"]
+servers[name] = entry
+path.write_text(json.dumps(data, indent=2) + "\n")
+print(f"added/updated server '{name}' in {path}")
+PY
+}
+
+cmd_list() {
+  [[ -f "$CONFIG_PATH" ]] || die "no config at $CONFIG_PATH (run: ssh-mcp-setup init)"
+  CONFIG_PATH="$CONFIG_PATH" py_json <<'PY'
+import json, os, pathlib
+data = json.loads(pathlib.Path(os.environ["CONFIG_PATH"]).expanduser().read_text())
+servers = data.get("servers") or {}
+if not servers:
+    print("(no servers)")
+else:
+    for name, cfg in servers.items():
+        host = cfg.get("host", "?")
+        user = cfg.get("username", "?")
+        port = cfg.get("port")
+        key = cfg.get("privateKeyPath", "?")
+        loc = f"{user}@{host}" + (f":{port}" if port else "")
+        print(f"{name}\t{loc}\tkey={key}")
+PY
+}
+
+cmd_doctor() {
+  local ok=1
+  info "config: $CONFIG_PATH"
+  if [[ ! -f "$CONFIG_PATH" ]]; then
+    info "FAIL  config missing (run: ssh-mcp-setup init)"
+    return 1
+  fi
+  info "OK    config file exists"
+
+  if ! command -v npx >/dev/null 2>&1; then
+    info "FAIL  npx not found (install Node.js)"
+    ok=0
+  else
+    info "OK    npx available"
+  fi
+
+  CONFIG_PATH="$CONFIG_PATH" HOME="$HOME" py_json <<'PY' || ok=0
+import json, os, pathlib, sys
+
+cfg_path = pathlib.Path(os.environ["CONFIG_PATH"]).expanduser()
+try:
+    data = json.loads(cfg_path.read_text())
+except Exception as e:
+    print(f"FAIL  invalid JSON: {e}")
+    sys.exit(1)
+
+servers = data.get("servers") or {}
+if not isinstance(servers, dict) or not servers:
+    print("FAIL  no servers configured")
+    sys.exit(1)
+
+home = pathlib.Path(os.environ["HOME"])
+failed = False
+for name, cfg in servers.items():
+    if not isinstance(cfg, dict):
+        print(f"FAIL  {name}: not an object")
+        failed = True
+        continue
+    for req in ("host", "username", "privateKeyPath"):
+        if not str(cfg.get(req) or "").strip():
+            print(f"FAIL  {name}: missing {req}")
+            failed = True
+    if "password" in cfg and not str(cfg.get("privateKeyPath") or "").strip():
+        print(f"FAIL  {name}: password-only auth unsupported by ssh-mcp-server")
+        failed = True
+    key = str(cfg.get("privateKeyPath") or "")
+    if key.startswith("~"):
+        key_path = home / key[2:].lstrip("/")
+    else:
+        key_path = pathlib.Path(key)
+    if key and not key_path.exists():
+        print(f"FAIL  {name}: private key not found: {cfg.get('privateKeyPath')}")
+        failed = True
+    else:
+        print(f"OK    {name}: {cfg.get('username')}@{cfg.get('host')} key={cfg.get('privateKeyPath')}")
+
+if "example-vps" in servers:
+    print("WARN  example-vps still present — replace with real servers")
+
+sys.exit(1 if failed else 0)
+PY
+
+  if [[ -f "$CURSOR_MCP" ]] && grep -q "$MCP_NAME" "$CURSOR_MCP" 2>/dev/null; then
+    info "OK    Cursor mcp entry looks present ($CURSOR_MCP)"
+  else
+    info "WARN  Cursor mcp entry missing — run: ssh-mcp-setup install --cursor"
+  fi
+
+  if [[ -f "$CODEX_TOML" ]] && grep -q "\[mcp_servers\.${MCP_NAME}\]" "$CODEX_TOML" 2>/dev/null; then
+    info "OK    Codex mcp entry looks present ($CODEX_TOML)"
+  else
+    info "WARN  Codex mcp entry missing — run: ssh-mcp-setup install --codex"
+  fi
+
+  # Quick MCP boot check (config load only)
+  if command -v npx >/dev/null 2>&1; then
+    local config_abs boot_log pid
+    config_abs="$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).expanduser().resolve())' "$CONFIG_PATH")"
+    boot_log="$(mktemp)"
+    npx -y "$NPM_PKG" --configPath="$config_abs" >"$boot_log" 2>&1 &
+    pid=$!
+    sleep 3
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    if grep -q 'SSH MCP Server running' "$boot_log"; then
+      info "OK    ssh-mcp-server starts with this config"
+    elif grep -qiE 'Invalid configuration|Config file not found|^Error:' "$boot_log"; then
+      info "FAIL  ssh-mcp-server rejected config:"
+      head -20 "$boot_log"
+      ok=0
+    else
+      info "WARN  could not confirm MCP boot (non-fatal)"
+    fi
+    rm -f "$boot_log"
+  fi
+
+  [[ "$ok" -eq 1 ]]
+}
+
+cmd_import_cursor_legacy() {
+  local src="${1:-${HOME}/.config/ssh-mcp-config.cursor.json}"
+  [[ -f "$src" ]] || die "source not found: $src"
+  init_config
+  SRC="$src" CONFIG_PATH="$CONFIG_PATH" py_json <<'PY'
+import json, os, pathlib, shutil
+src = pathlib.Path(os.environ["SRC"]).expanduser()
+dst = pathlib.Path(os.environ["CONFIG_PATH"]).expanduser()
+if dst.exists():
+    bak = dst.with_suffix(dst.suffix + ".bak")
+    shutil.copy2(dst, bak)
+    print(f"backed up {dst} → {bak}")
+shutil.copy2(src, dst)
+print(f"imported {src} → {dst}")
+PY
+}
+
+usage() {
+  cat <<EOF
+ssh-mcp-setup — easy SSH MCP setup for Cursor & Codex
+
+Usage:
+  ssh-mcp-setup init
+  ssh-mcp-setup install [--all|--cursor|--codex]
+  ssh-mcp-setup add --name NAME --host HOST --user USER --key PATH [--port N]
+  ssh-mcp-setup list
+  ssh-mcp-setup doctor
+  ssh-mcp-setup path
+  ssh-mcp-setup import-legacy [PATH]
+
+Config:  $CONFIG_PATH
+Package: $NPM_PKG
+
+Note: @uarlouski/ssh-mcp-server requires privateKeyPath (password-only servers are not supported).
+EOF
+}
+
+main() {
+  local cmd="${1:-}"
+  shift || true
+  case "$cmd" in
+    init) init_config ;;
+    install) cmd_install "$@" ;;
+    add) cmd_add "$@" ;;
+    list) cmd_list "$@" ;;
+    doctor) cmd_doctor "$@" ;;
+    path) cmd_path ;;
+    import-legacy) cmd_import_cursor_legacy "$@" ;;
+    -h|--help|help|"") usage ;;
+    *) die "unknown command: $cmd (try --help)" ;;
+  esac
+}
+
+main "$@"
